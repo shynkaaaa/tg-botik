@@ -1,11 +1,13 @@
 import asyncio
 import html
 import math
+import re
 import time
 from functools import wraps
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from aiogram.filters import Command
+from aiogram.exceptions import TelegramAPIError
 from aiogram.types import Message
 from aiogram.dispatcher.router import Router
 
@@ -61,10 +63,19 @@ def _load_accounts_safe() -> Dict[str, Any]:
     return load_accounts(Config.FACEIT_ACCOUNTS_PATH)
 
 
-def _entries_from_accounts(accounts: Dict[str, Any]) -> List[Tuple[Optional[str], str]]:
+def _normalize_telegram_username(value: Any) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    username = value.strip().removeprefix("@")
+    return username if re.fullmatch(r"[A-Za-z0-9_]{3,32}", username) else None
+
+
+def _entries_from_accounts(
+    accounts: Dict[str, Any],
+) -> List[Tuple[str, Optional[str], str, Optional[str]]]:
     seen_urls = set()
-    result: List[Tuple[Optional[str], str]] = []
-    for value in accounts.values():
+    result: List[Tuple[str, Optional[str], str, Optional[str]]] = []
+    for user_id, value in accounts.items():
         entry = extract_account_entry(value)
         if not entry:
             continue
@@ -72,8 +83,25 @@ def _entries_from_accounts(accounts: Dict[str, Any]) -> List[Tuple[Optional[str]
         if profile_url in seen_urls:
             continue
         seen_urls.add(profile_url)
-        result.append((nickname, profile_url))
+        telegram_username = None
+        if isinstance(value, dict):
+            telegram_username = _normalize_telegram_username(value.get("telegram_username"))
+        result.append((str(user_id), nickname, profile_url, telegram_username))
     return result
+
+
+async def _resolve_telegram_username(
+    message: Message, user_id: str, configured_username: Optional[str]
+) -> Optional[str]:
+    if configured_username:
+        return configured_username
+    if not user_id.isdecimal():
+        return None
+    try:
+        chat = await message.bot.get_chat(int(user_id))
+    except TelegramAPIError:
+        return None
+    return _normalize_telegram_username(chat.username)
 
 
 async def _fetch_game_stats(nickname: str) -> Optional[Tuple[int, int]]:
@@ -294,10 +322,10 @@ async def cmd_faceit_top(message: Message) -> Optional[bool]:
         await message.answer("Не задан FACEIT_API_KEY. Добавь ключ в .env.")
         return
 
-    results: List[Tuple[str, str, int, int]] = []
+    results: List[Tuple[str, str, int, int, Optional[str]]] = []
     skipped: List[str] = []
 
-    for nickname, profile_url in entries:
+    for user_id, nickname, profile_url, configured_username in entries:
         if not nickname:
             skipped.append(profile_url)
             continue
@@ -326,7 +354,8 @@ async def cmd_faceit_top(message: Message) -> Optional[bool]:
 
         elo, level = stats
         display_name = nickname or profile_url
-        results.append((display_name, profile_url, elo, level))
+        telegram_username = await _resolve_telegram_username(message, user_id, configured_username)
+        results.append((display_name, profile_url, elo, level, telegram_username))
 
     if not results:
         await message.answer("Нет данных по Elo для текущей игры.")
@@ -335,10 +364,16 @@ async def cmd_faceit_top(message: Message) -> Optional[bool]:
     results.sort(key=lambda item: item[2], reverse=True)
 
     lines = [f"Топ Faceit по Elo ({Config.FACEIT_GAME}):"]
-    for idx, (display_name, profile_url, elo, level) in enumerate(results, start=1):
+    for idx, (display_name, profile_url, elo, level, telegram_username) in enumerate(
+        results, start=1
+    ):
         safe_name = html.escape(display_name)
+        telegram_link = (
+            f'<a href="https://t.me/{telegram_username}?profile">{telegram_username}</a> — '
+            if telegram_username else ""
+        )
         lines.append(
-            f"{idx}. <a href=\"{profile_url}\">{safe_name}</a> — {elo} Elo (lvl {level})"
+            f"{idx}. {telegram_link}<a href=\"{profile_url}\">{safe_name}</a> — {elo} Elo (lvl {level})"
         )
 
     if skipped:
