@@ -1,6 +1,6 @@
 import time
 
-from aiogram import types
+from aiogram import F, types
 from aiogram.filters import Command
 from aiogram.dispatcher.router import Router
 
@@ -15,7 +15,7 @@ async def cmd_schedule(message: types.Message):
         reply_markup=get_inline_keyboard(message.from_user.id)
     )
 
-@router.callback_query()
+@router.callback_query(F.data.regexp(r"^(?:station_[0-9]+|general_schedule):[0-9]+$"))
 async def handle_callback(callback: types.CallbackQuery):
     data = callback.data.split(":")[0]
     schedule = parse_schedule()

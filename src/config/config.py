@@ -13,3 +13,7 @@ class Config:
         "FACEIT_ACCOUNTS_PATH",
         os.path.join(BASE_DIR, "data", "faceit_accounts.json")
     )
+    TMDB_API_KEY = os.getenv("TMDB_API_KEY")
+    TMDB_ACCESS_TOKEN = os.getenv("TMDB_ACCESS_TOKEN")
+    GUESS_DB_PATH = os.path.join(BASE_DIR, os.getenv("GUESS_DB_PATH", "data/guess/catalog.sqlite3"))
+    GUESS_MEDIA_PATH = os.path.join(BASE_DIR, os.getenv("GUESS_MEDIA_PATH", "data/guess/media"))

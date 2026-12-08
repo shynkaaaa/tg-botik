@@ -17,6 +17,9 @@ class AntiSpamMiddleware(BaseMiddleware):
         event: Union[Message, CallbackQuery],
         data: Dict[str, Any]
     ) -> Any:
+        handler_object = data.get("handler")
+        if getattr(handler_object, "flags", {}).get("guess_game"):
+            return await handler(event, data)
         if isinstance(event, Message) and event.text:
             command = event.text.split(maxsplit=1)[0].partition("@")[0]
             if command in ("/faceit_me", "/faceit_top"):

@@ -9,7 +9,10 @@ class CheckOwnerMiddleware(BaseMiddleware):
         event: CallbackQuery,
         data: Dict[str, Any]
     ) -> Any:
-        cb_data = event.data
+        cb_data = event.data or ""
+        if cb_data.startswith("guess:"):
+            # The game checks the current leader and round under its own chat lock.
+            return await handler(event, data)
         user_id = event.from_user.id
 
         # Ожидаем формат: "action:owner_id"
