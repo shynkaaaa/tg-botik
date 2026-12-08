@@ -33,15 +33,15 @@ async def game_error(message, exc):
         await message.answer("Не удалось отправить кадр. Попробуй ещё раз через /guess.")
 
 
-@router.message(Command("guess", "anime", "movie"), flags={"guess_game": True})
+@router.message(Command("guess", "anime", "movie", "series"), flags={"guess_game": True})
 async def start_game(message: Message):
     if not message.from_user or message.from_user.is_bot or message.sender_chat:
         await message.answer("Начни игру от своего пользователя, без анонимного режима.")
         return
     command = message.text.split(maxsplit=1)[0].partition("@")[0]
     game = service()
-    if command in {"/anime", "/movie"} or game.active(message.chat.id):
-        mode = "anime" if command == "/anime" else ("movie" if command == "/movie" else "mixed")
+    if command in {"/anime", "/movie", "/series"} or game.active(message.chat.id):
+        mode = {"/anime": "anime", "/movie": "movie", "/series": "series"}.get(command, "mixed")
         try:
             await game.start(message.bot, message.chat.id, player(message.from_user), mode)
         except (GameError, TelegramAPIError, OSError) as exc:
@@ -49,12 +49,14 @@ async def start_game(message: Message):
         return
     counts = game.catalog.counts()
     buttons = [[InlineKeyboardButton(text=label, callback_data=f"guess:mode:{mode}:{message.from_user.id}")]
-               for mode, label in [("anime", "🎌 Аниме"), ("movie", "🎬 Фильмы"), ("mixed", "🎲 Всё вместе")]]
+               for mode, label in [("anime", "🎌 Аниме"), ("movie", "🎬 Фильмы"),
+                                   ("series", "📺 Сериалы"), ("mixed", "🎲 Всё вместе")]]
     await message.answer(
         "🎞 <b>Угадай по кадру</b>\n\nВыбери режим. Ты станешь первым ведущим, "
         "а угадывать смогут все участники чата.\n"
         "Ещё кадр — через 5 с, буквы — через 11 с, пропуск — через 30 с.\n\n"
-        f"В базе: {counts['anime']} аниме и {counts['movie']} фильмов.\nПравила: /guess_rules",
+        f"В базе: {counts['anime']} аниме, {counts['movie']} фильмов и {counts['series']} сериалов.\n"
+        "Правила: /guess_rules",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
     )
 
@@ -91,11 +93,12 @@ async def sources(message: Message):
     counts = service().catalog.counts()
     text = (
         "<b>Источники игры</b>\n\n"
-        'Фильмы: <a href="https://www.themoviedb.org/">TMDB</a>.\n'
+        'Фильмы и сериалы: <a href="https://www.themoviedb.org/">TMDB</a>.\n'
         "This product uses the TMDB API but is not endorsed or certified by TMDB.\n\n"
         'Аниме: <a href="https://shikimori.one/">Shikimori</a>.\n'
         "Изображения принадлежат соответствующим правообладателям.\n\n"
-        f"Загружено: {counts['anime']} аниме, {counts['movie']} фильмов, {counts['frames']} кадров."
+        f"Загружено: {counts['anime']} аниме, {counts['movie']} фильмов, "
+        f"{counts['series']} сериалов, {counts['frames']} кадров."
     )
     logo = Path(BASE_DIR) / "assets" / "tmdb.png"
     if logo.is_file():

@@ -79,9 +79,11 @@ class ShikimoriSource(JsonSource):
                 return
             yield from data
 
-    def details(self, candidate):
+    def details(self, candidate, skip_franchise=None):
         external_id = candidate["id"]
         data = self.get(f"{self.base}/api/animes/{external_id}", delay=0.85)
+        if skip_franchise and skip_franchise(data.get("franchise")):
+            return None
         screenshots = self.get(f"{self.base}/api/animes/{external_id}/screenshots", delay=0.85)
         aliases = [data.get("name"), data.get("russian")]
         for field in ("english", "japanese", "synonyms"):
@@ -153,6 +155,60 @@ class TmdbSource(JsonSource):
         }
 
 
+class TmdbSeriesSource(TmdbSource):
+    kind = "series"
+
+    def candidates(self, pages=100):
+        for page in range(1, pages + 1):
+            data = self.api(
+                "discover/tv", page=page, language="ru-RU", include_adult="false",
+                sort_by="popularity.desc", without_genres="16,10763,10764,10767",
+                **{"vote_count.gte": 100},
+            )
+            shows = data.get("results", [])
+            if not shows:
+                return
+            yield from shows
+
+    def details(self, candidate):
+        external_id = candidate["id"]
+        data = self.api(f"tv/{external_id}", language="ru-RU",
+                        append_to_response="alternative_titles")
+        if data.get("type") not in {"Scripted", "Miniseries"} or any(
+            genre.get("id") == 16 for genre in data.get("genres", [])
+        ):
+            return None
+        aliases = [data.get("name"), data.get("original_name")]
+        aliases.extend(item.get("title") for item in
+                       data.get("alternative_titles", {}).get("results", [])
+                       if item.get("iso_3166_1") in {"RU", "US", "GB"})
+        seasons = sorted(
+            (s for s in data.get("seasons", [])
+             if s.get("season_number", 0) > 0 and s.get("episode_count", 0) > 0),
+            key=lambda s: s["season_number"],
+        )
+        # Episode stills are actual scenes; posters and promotional series backdrops
+        # are deliberately not used as a fallback for this category.
+        images = []
+        for season in seasons[:3]:
+            details = self.api(f"tv/{external_id}/season/{season['season_number']}", language="ru-RU")
+            images.extend(
+                f"https://image.tmdb.org/t/p/w780{episode['still_path']}"
+                for episode in details.get("episodes", []) if episode.get("still_path")
+            )
+            if len(set(images)) >= 3:
+                break
+        aired = data.get("first_air_date") or ""
+        return {
+            "kind": self.kind, "source": self.source, "external_id": external_id,
+            "name": clean_name(data.get("name") or data.get("original_name")),
+            "aliases": [clean_name(a) for a in aliases if a],
+            "year": int(aired[:4]) if aired[:4].isdigit() else None,
+            "source_url": f"https://www.themoviedb.org/tv/{external_id}",
+            "images": list(dict.fromkeys(images)),
+        }
+
+
 def download_frames(urls, media_dir, wanted=3):
     """Spread candidates across a gallery; store content-addressed JPEG/PNG originals."""
     urls = list(dict.fromkeys(urls))
@@ -210,13 +266,21 @@ def import_source(catalog, provider, target, frames_per_title=3, workers=4):
         logger.info("%s: %s/%s already available", provider.source, existing, target)
         return existing
     def prepare(candidate):
-        if catalog.has_title(provider.source, candidate["id"]):
+        if catalog.has_title(provider.source, candidate["id"], provider.kind):
             return None
-        data = provider.details(candidate)
+        if provider.kind == "anime":
+            data = provider.details(candidate, skip_franchise=catalog.has_franchise)
+        else:
+            data = provider.details(candidate)
+        if data is None:
+            return None
         if provider.kind == "anime" and catalog.has_franchise(data.get("franchise")):
             return None
         urls = data.pop("images")
-        return data, download_frames(urls, catalog.media_dir, frames_per_title)
+        images = download_frames(urls, catalog.media_dir, frames_per_title)
+        if len(images) < frames_per_title:
+            return None
+        return data, images
 
     failures, exhausted = 0, False
     candidates = iter(provider.candidates())
@@ -230,7 +294,7 @@ def import_source(catalog, provider, target, frames_per_title=3, workers=4):
                     except StopIteration:
                         exhausted = True
                         break
-                    if not catalog.has_title(provider.source, candidate["id"]):
+                    if not catalog.has_title(provider.source, candidate["id"], provider.kind):
                         pending[executor.submit(prepare, candidate)] = candidate["id"]
                 if not pending:
                     break
@@ -245,6 +309,7 @@ def import_source(catalog, provider, target, frames_per_title=3, workers=4):
                         if failures >= 10:
                             raise SourceError(f"{provider.source}: слишком много ошибок; импорт можно продолжить позже.")
                         continue
+                    failures = 0
                     if result is None or existing >= target:
                         continue
                     data, images = result

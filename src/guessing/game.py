@@ -22,7 +22,7 @@ LETTERS_AFTER = 11
 SKIP_AFTER = 30
 
 RULES = (
-    "🎞 <b>Угадай фильм или аниме по кадру</b>\n\n"
+    "🎞 <b>Угадай фильм, аниме или сериал по кадру</b>\n\n"
     "Пиши название обычным сообщением. Принимаются названия на русском, "
     "английском и доступные альтернативные названия. Регистр, пробелы и знаки "
     "препинания не важны.\n\n"
@@ -33,7 +33,7 @@ RULES = (
     "• с 30-й секунды — пропустить произведение.\n"
     "Оба вида подсказки доступны по одному разу за раунд. "
     "Время считается от начала раунда. После пропуска ведущий остаётся прежним.\n\n"
-    "/guess — выбор режима\n/anime — аниме\n/movie — фильмы\n"
+    "/guess — выбор режима\n/anime — аниме\n/movie — фильмы\n/series — сериалы\n"
     "/guess_top — счёт этого чата\n/guess_stop — остановить игру\n"
     "/guess_sources — источники базы\n\n"
     "В группе бот должен видеть сообщения: назначь его администратором "
@@ -55,10 +55,10 @@ def mask_title(name: str, revealed: Set[int]) -> str:
     words = []
     for word in re.finditer(r"\S+", name):
         words.append(" ".join(
-            char if not char.isalnum() or index in revealed else "_"
+            char if not char.isalnum() or index in revealed else "□"
             for index, char in enumerate(name[word.start():word.end()], word.start())
         ))
-    return "   ".join(words)
+    return " │ ".join(words)
 
 
 @dataclass(frozen=True)
@@ -106,7 +106,7 @@ class GameService:
 
     @staticmethod
     def caption(room, round_):
-        category = "🎌 Аниме" if round_.title.kind == "anime" else "🎬 Фильм"
+        category = {"anime": "🎌 Аниме", "movie": "🎬 Фильм", "series": "📺 Сериал"}[round_.title.kind]
         mask = html.escape(mask_title(round_.title.name, round_.revealed))
         return (
             f"{category}\n\n<code>{mask}</code>\n\n"
@@ -182,7 +182,7 @@ class GameService:
             )
 
     async def start(self, bot, chat_id, player, mode):
-        if mode not in {"anime", "movie", "mixed"}:
+        if mode not in {"anime", "movie", "series", "mixed"}:
             raise GameError("Неизвестный режим игры.")
         async with self.lock(chat_id):
             room = self.rooms.get(chat_id)

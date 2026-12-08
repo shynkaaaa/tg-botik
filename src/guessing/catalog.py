@@ -2,7 +2,8 @@ import hashlib
 import random
 import sqlite3
 import time
-from contextlib import contextmanager
+import uuid
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List
@@ -38,14 +39,15 @@ class Catalog:
                 PRAGMA journal_mode=WAL;
                 CREATE TABLE IF NOT EXISTS guess_titles (
                     id INTEGER PRIMARY KEY,
-                    kind TEXT NOT NULL CHECK(kind IN ('anime', 'movie')),
+                    kind TEXT NOT NULL CHECK(kind IN ('anime', 'movie', 'series')),
                     source TEXT NOT NULL,
                     external_id TEXT NOT NULL,
                     name TEXT NOT NULL,
                     year INTEGER,
                     franchise TEXT,
                     source_url TEXT NOT NULL,
-                    UNIQUE(source, external_id)
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    UNIQUE(source, kind, external_id)
                 );
                 CREATE TABLE IF NOT EXISTS guess_aliases (
                     title_id INTEGER NOT NULL REFERENCES guess_titles(id),
@@ -82,6 +84,63 @@ class Catalog:
                     PRIMARY KEY(chat_id, user_id)
                 );
             """)
+        self._migrate_titles()
+        with self.connect() as db:
+            if "enabled" not in {row["name"] for row in db.execute("PRAGMA table_info(guess_titles)")}:
+                db.execute("ALTER TABLE guess_titles ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1")
+
+    def _migrate_titles(self):
+        """Extend the old two-category schema without changing IDs or child rows."""
+        with self.connect() as db:
+            definition = db.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='guess_titles'"
+            ).fetchone()[0]
+        if "'series'" in definition:
+            return
+        db = sqlite3.connect(str(self.database), timeout=30)
+        try:
+            # Make an online SQLite backup, including any committed WAL pages.
+            backup_path = self.database.with_name(
+                self.database.stem + ".before-series-" + uuid.uuid4().hex[:8] + ".sqlite3"
+            )
+            with closing(sqlite3.connect(str(backup_path))) as backup:
+                db.backup(backup)
+            db.execute("PRAGMA foreign_keys=OFF")
+            db.execute("BEGIN IMMEDIATE")
+            definition = db.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='guess_titles'"
+            ).fetchone()[0]
+            if "'series'" in definition:
+                db.rollback()
+                return
+            db.execute("""
+                CREATE TABLE guess_titles_next (
+                    id INTEGER PRIMARY KEY,
+                    kind TEXT NOT NULL CHECK(kind IN ('anime', 'movie', 'series')),
+                    source TEXT NOT NULL,
+                    external_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    year INTEGER,
+                    franchise TEXT,
+                    source_url TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    UNIQUE(source, kind, external_id)
+                )
+            """)
+            db.execute("""
+                INSERT INTO guess_titles_next(id, kind, source, external_id, name, year, franchise, source_url)
+                SELECT id, kind, source, external_id, name, year, franchise, source_url FROM guess_titles
+            """)
+            db.execute("DROP TABLE guess_titles")
+            db.execute("ALTER TABLE guess_titles_next RENAME TO guess_titles")
+            if db.execute("PRAGMA foreign_key_check").fetchall():
+                raise sqlite3.IntegrityError("Catalog migration would break existing references")
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
 
     @contextmanager
     def connect(self):
@@ -95,35 +154,38 @@ class Catalog:
             db.close()
 
     def counts(self):
-        result = {"anime": 0, "movie": 0, "frames": 0}
+        result = {"anime": 0, "movie": 0, "series": 0, "frames": 0}
         with self.connect() as db:
             for row in db.execute("""
                 SELECT t.kind, COUNT(*) AS count FROM guess_titles t
-                WHERE (SELECT COUNT(*) FROM guess_frames f
+                WHERE t.enabled=1 AND (SELECT COUNT(*) FROM guess_frames f
                        WHERE f.title_id=t.id AND f.enabled=1) >= 2
                 GROUP BY t.kind
             """):
                 result[row["kind"]] = row["count"]
             result["frames"] = db.execute(
-                "SELECT COUNT(*) FROM guess_frames WHERE enabled=1"
+                """SELECT COUNT(*) FROM guess_frames f JOIN guess_titles t ON t.id=f.title_id
+                WHERE f.enabled=1 AND t.enabled=1"""
             ).fetchone()[0]
         return result
 
-    def has_title(self, source, external_id):
+    def has_title(self, source, external_id, kind):
         with self.connect() as db:
             return db.execute("""
                 SELECT t.id FROM guess_titles t
-                WHERE source=? AND external_id=? AND
+                WHERE source=? AND external_id=? AND kind=? AND t.enabled=1 AND
                 (SELECT COUNT(*) FROM guess_frames f
                  WHERE f.title_id=t.id AND f.enabled=1) >= 2
-            """, (source, str(external_id))).fetchone() is not None
+            """, (source, str(external_id), kind)).fetchone() is not None
 
     def has_franchise(self, franchise):
         if not franchise:
             return False
         with self.connect() as db:
             return db.execute(
-                "SELECT 1 FROM guess_titles WHERE kind='anime' AND franchise=?",
+                """SELECT 1 FROM guess_titles t WHERE kind='anime' AND franchise=? AND t.enabled=1
+                AND (SELECT COUNT(*) FROM guess_frames f
+                     WHERE f.title_id=t.id AND f.enabled=1) >= 2""",
                 (franchise,),
             ).fetchone() is not None
 
@@ -136,13 +198,13 @@ class Catalog:
             db.execute("""
                 INSERT INTO guess_titles(kind, source, external_id, name, year, franchise, source_url)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(source, external_id) DO UPDATE SET
+                ON CONFLICT(source, kind, external_id) DO UPDATE SET
                 name=excluded.name, year=excluded.year, franchise=excluded.franchise,
-                source_url=excluded.source_url
+                source_url=excluded.source_url, enabled=1
             """, (kind, source, str(external_id), name, year, franchise, source_url))
             title_id = db.execute(
-                "SELECT id FROM guess_titles WHERE source=? AND external_id=?",
-                (source, str(external_id)),
+                "SELECT id FROM guess_titles WHERE source=? AND external_id=? AND kind=?",
+                (source, str(external_id), kind),
             ).fetchone()[0]
             for alias in {name, *aliases}:
                 if alias and alias.strip():
@@ -164,7 +226,7 @@ class Catalog:
         with self.connect() as db:
             rows = db.execute("""
                 SELECT t.* FROM guess_titles t
-                WHERE (?='mixed' OR t.kind=?) AND
+                WHERE t.enabled=1 AND (?='mixed' OR t.kind=?) AND
                 (SELECT COUNT(*) FROM guess_frames f
                  WHERE f.title_id=t.id AND f.enabled=1) >= 2
             """, (kind, kind)).fetchall()
@@ -197,6 +259,10 @@ class Catalog:
                 random.shuffle(frames)
                 return Title(row["id"], row["kind"], row["name"], aliases, frames)
         raise EmptyCatalog("В этой категории пока нет произведений с двумя рабочими кадрами.")
+
+    def set_title_enabled(self, title_id, enabled):
+        with self.connect() as db:
+            db.execute("UPDATE guess_titles SET enabled=? WHERE id=?", (int(enabled), title_id))
 
     def remember(self, chat_id, title_id):
         with self.connect() as db:

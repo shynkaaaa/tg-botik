@@ -50,6 +50,7 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
             for number, title, kind in [
                 (1, "Начало", "movie"), (2, "Матрица", "movie"),
                 (3, "Тетрадь смерти", "anime"), (4, "Наруто", "anime"),
+                (5, "Во все тяжкие", "series"), (6, "Шерлок", "series"),
             ]:
                 images = []
                 for index in range(2):
@@ -101,7 +102,10 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(guess, "service", return_value=game), patch.object(
                 schedule, "parse_schedule", return_value=metro_rows
             ) as parse_metro:
-                for mode in ("anime", "movie", "mixed"):
+                await message("/series")
+                self.assertEqual(game.rooms[chat.id].current.title.kind, "series")
+                await button(f"guess:stop:{game.rooms[chat.id].current.token}")
+                for mode in ("anime", "movie", "series", "mixed"):
                     await message("/guess")
                     menu = session.calls[-1].reply_markup
                     data = next(
